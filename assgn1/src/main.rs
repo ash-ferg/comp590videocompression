@@ -18,6 +18,38 @@ use toy_ac::symbol_model::VectorCountSymbolModel;
 
 use ffmpeg_sidecar::event::StreamTypeSpecificData::Video;
 
+fn median3(a: u8, b: u8, c: u8) -> u8 {
+    if a > b {
+        if b > c {
+            b
+        } else if a > c {
+            c
+        } else {
+            a
+        }
+    } else if a > c {
+        a
+    } else if b > c {
+        c
+    } else {
+        b
+    }
+}
+
+fn context_index(prior: u8, left: u8, up: u8) -> usize {
+    let spatial_activity =
+        ((left.abs_diff(up) as u16 + left.abs_diff(prior) as u16 + up.abs_diff(prior) as u16) / 3) as u8;
+    let activity_bucket = (spatial_activity >> 4) & 0x0f;
+    let prior_bucket = (prior >> 4) << 4;
+    (prior_bucket | activity_bucket) as usize
+}
+
+fn make_context_models() -> Vec<VectorCountSymbolModel<u8>> {
+    (0..256)
+        .map(|_| VectorCountSymbolModel::new((0u16..=255).map(|s| s as u8).collect()))
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Make sure ffmpeg is installed
     ffmpeg_sidecar::download::auto_download().unwrap();
@@ -106,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut enc = Encoder::new();
 
     // Set up arithmetic coding context(s)
-    let mut pixel_difference_pdf = VectorCountSymbolModel::new((0..=255).collect());
+    let mut residual_models = make_context_models();
 
     // Process frames
     for frame in iter.filter_frames() {
@@ -124,17 +156,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for c in 0..width {
                     let pixel_index = (r * width + c) as usize;
 
-                    // Encode difference with same pixel in prior frame.
-                    // Normalize and modulate difference to 8-bit range.
-                    let pixel_difference = (((current_frame[pixel_index] as i32)
-                        - (prior_frame[pixel_index] as i32))
-                        + 256)
-                        % 256;
+                    let prior_value = prior_frame[pixel_index];
+                    let left_value = if c > 0 {
+                        current_frame[pixel_index - 1]
+                    } else {
+                        prior_value
+                    };
+                    let up_value = if r > 0 {
+                        current_frame[pixel_index - width as usize]
+                    } else {
+                        prior_value
+                    };
+                    let predictor = median3(left_value, up_value, prior_value);
+                    let ctx = context_index(prior_value, left_value, up_value);
+                    let residual = current_frame[pixel_index].wrapping_sub(predictor);
 
-                    enc.encode(&pixel_difference, &pixel_difference_pdf, &mut bw);
-
-                    // Update context
-                    pixel_difference_pdf.incr_count(&pixel_difference);
+                    enc.encode(&residual, &residual_models[ctx], &mut bw);
+                    residual_models[ctx].incr_count(&residual);
                 }
             }
 
@@ -178,7 +216,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut dec = Decoder::new();
 
-        let mut pixel_difference_pdf = VectorCountSymbolModel::new((0..=255).collect());
+        let mut residual_models = make_context_models();
 
         // Set up initial prior frame as uniform medium gray
         let mut prior_frame = vec![128 as u8; (width * height) as usize];
@@ -191,17 +229,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let current_frame: Vec<u8> = frame.data; // <- raw pixel y values
+                let mut reconstructed_frame = vec![0u8; (width * height) as usize];
 
                 // Process pixels in row major order.
                 for r in 0..height {
                     for c in 0..width {
                         let pixel_index = (r * width + c) as usize;
-                        let decoded_pixel_difference = dec.decode(&pixel_difference_pdf, &mut br).to_owned();
-                        pixel_difference_pdf.incr_count(&decoded_pixel_difference);
+                        let prior_value = prior_frame[pixel_index];
+                        let left_value = if c > 0 {
+                            reconstructed_frame[pixel_index - 1]
+                        } else {
+                            prior_value
+                        };
+                        let up_value = if r > 0 {
+                            reconstructed_frame[pixel_index - width as usize]
+                        } else {
+                            prior_value
+                        };
+                        let predictor = median3(left_value, up_value, prior_value);
+                        let ctx = context_index(prior_value, left_value, up_value);
+                        let decoded_residual = dec.decode(&residual_models[ctx], &mut br).to_owned();
+                        residual_models[ctx].incr_count(&decoded_residual);
 
-                        let pixel_value = (prior_frame[pixel_index] as i32 + decoded_pixel_difference) % 256;
+                        let pixel_value = predictor.wrapping_add(decoded_residual);
+                        reconstructed_frame[pixel_index] = pixel_value;
 
-                        if pixel_value != current_frame[pixel_index] as i32 {
+                        if pixel_value != current_frame[pixel_index] {
                             println!(
                                 " error at ({}, {}), should decode {}, got {}",
                                 c, r, current_frame[pixel_index], pixel_value
@@ -212,7 +265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 println!("correct.");
-                prior_frame = current_frame;
+                prior_frame = reconstructed_frame;
             } else {
                 break 'outer_loop;
             }
